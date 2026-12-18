@@ -1,0 +1,267 @@
+"""FilaBox Sync – gleicht Bambu-AMS-Slots (ha-bambulab) mit Spoolman ab.
+
+- Spule mit bekanntem RFID-Tag im Slot  -> Ort = Slot, Restmenge vom AMS übernehmen
+- Spule verschwindet aus dem Slot       -> aus dem Slot austragen, Push mit "Zurück in Box …"
+- Unbekannte Bambu-Spule im Slot        -> Push "mit FilaBox einlagern"
+- Slots ohne Tag (Fremdfilament) und ein ausgeschalteter Drucker werden ignoriert.
+"""
+import asyncio
+import json
+import logging
+import os
+from datetime import datetime, timezone
+
+import aiohttp
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+log = logging.getLogger("filabox")
+
+OPTIONS = json.load(open("/data/options.json"))
+SPOOLMAN = OPTIONS["spoolman_url"].rstrip("/") + "/api/v1"
+NOTIFY = OPTIONS["notify_service"]
+SLOTS = {s["entity"]: s["name"] for s in OPTIONS["slots"]}
+TOKEN = os.environ["SUPERVISOR_TOKEN"]
+HA_REST = "http://supervisor/core/api"
+HA_WS = "ws://supervisor/core/websocket"
+STATE_FILE = "/data/state.json"
+
+ACTION_BACK = "FILABOX_BACK_"
+ACTION_OPEN = "FILABOX_OPEN"
+
+
+def load_state():
+    try:
+        return json.load(open(STATE_FILE))
+    except Exception:
+        return {"notified_unknown": []}
+
+
+def save_state(st):
+    json.dump(st, open(STATE_FILE, "w"))
+
+
+def dec(extra, key):
+    raw = (extra or {}).get(key)
+    if not raw:
+        return None
+    try:
+        v = json.loads(raw)
+        return v or None
+    except Exception:
+        return raw
+
+
+def enc(v):
+    return json.dumps(v)
+
+
+def tag_of(attrs):
+    t = (attrs.get("tag_uid") or "").upper()
+    if not t or set(t) <= {"0"}:
+        return None
+    return t[:8]
+
+
+def same_tag(a, b):
+    if not a or not b:
+        return False
+    n = min(len(a), len(b))
+    return n >= 8 and a.upper()[:n] == b.upper()[:n]
+
+
+class Sync:
+    def __init__(self, session):
+        self.s = session
+        self.state = load_state()
+        self.lock = asyncio.Lock()
+
+    # ---------- Spoolman ----------
+    async def sm(self, method, path, body=None):
+        async with self.s.request(method, SPOOLMAN + path, json=body, timeout=aiohttp.ClientTimeout(total=15)) as r:
+            if r.status >= 300:
+                raise RuntimeError(f"Spoolman {r.status}: {await r.text()}")
+            return await r.json()
+
+    async def spools(self):
+        return await self.sm("GET", "/spool?allow_archived=false")
+
+    def find_by_tag(self, spools, tag, uuid):
+        for sp in spools:
+            ex = sp.get("extra", {})
+            if same_tag(dec(ex, "tag_uid_1"), tag) or same_tag(dec(ex, "tag_uid_2"), tag):
+                return sp
+            if uuid and dec(ex, "tray_uuid") == uuid:
+                return sp
+        return None
+
+    # ---------- Home Assistant ----------
+    async def ha_get(self, path):
+        async with self.s.get(HA_REST + path, headers={"Authorization": f"Bearer {TOKEN}"}) as r:
+            return await r.json()
+
+    async def notify(self, title, message, actions=None, tag=None):
+        data = {"title": title, "message": message, "data": {"group": "filabox"}}
+        if actions:
+            data["data"]["actions"] = actions
+        if tag:
+            data["data"]["tag"] = tag
+        try:
+            async with self.s.post(
+                f"{HA_REST}/services/notify/{NOTIFY}", json=data,
+                headers={"Authorization": f"Bearer {TOKEN}"},
+            ) as r:
+                if r.status >= 300:
+                    log.warning("Notify fehlgeschlagen: %s %s", r.status, await r.text())
+        except Exception as e:
+            log.warning("Notify fehlgeschlagen: %s", e)
+
+    # ---------- Kernlogik ----------
+    async def handle_slot(self, entity, state_obj):
+        if state_obj is None:
+            return
+        st = state_obj.get("state")
+        if st in ("unavailable", "unknown", None):
+            return  # Drucker aus/offline -> nichts anfassen
+        attrs = state_obj.get("attributes", {})
+        slot = SLOTS[entity]
+        tag = tag_of(attrs)
+        uuid = attrs.get("tray_uuid")
+        if uuid and set(uuid) <= {"0"}:
+            uuid = None
+
+        async with self.lock:
+            spools = await self.spools()
+            current = self.find_by_tag(spools, tag, uuid) if tag else None
+
+            # Spulen, die noch in diesem Slot gebucht sind, aber nicht mehr drin stecken
+            for sp in spools:
+                if sp.get("location") == slot and (current is None or sp["id"] != current["id"]):
+                    await self.removed(sp, slot)
+
+            if tag is None:
+                return  # leer oder Fremdfilament ohne Tag
+
+            if current is None:
+                if tag not in self.state["notified_unknown"]:
+                    self.state["notified_unknown"].append(tag)
+                    save_state(self.state)
+                    await self.notify(
+                        "Unbekannte Bambu-Spule",
+                        f"{attrs.get('name', 'Spule')} in {slot} ist noch nicht in FilaBox. "
+                        "Spule mit „Neue Spule“ einlagern.",
+                        actions=[{"action": ACTION_OPEN, "title": "FilaBox öffnen", "uri": "app://de.max.filabox"}],
+                        tag=f"filabox-unknown-{tag}",
+                    )
+                return
+
+            await self.inserted(current, slot, attrs, uuid)
+
+    async def inserted(self, sp, slot, attrs, uuid):
+        patch = {}
+        extra = {}
+        loc = sp.get("location")
+        if loc != slot:
+            if loc and loc.startswith("Box "):
+                extra["last_box"] = enc(loc)
+            patch["location"] = slot
+            log.info("#%s %s -> %s", sp["id"], sp["filament"]["name"], slot)
+        if uuid and not dec(sp.get("extra"), "tray_uuid"):
+            extra["tray_uuid"] = enc(uuid)
+        rem = attrs.get("remaining_weight_g")
+        if attrs.get("remain_enabled") and isinstance(rem, (int, float)) and rem >= 0:
+            if abs((sp.get("remaining_weight") or 0) - rem) >= 1:
+                patch["remaining_weight"] = rem
+        if not sp.get("first_used"):
+            patch["first_used"] = datetime.now(timezone.utc).isoformat()
+        if extra:
+            patch["extra"] = extra
+        if patch:
+            await self.sm("PATCH", f"/spool/{sp['id']}", patch)
+
+    async def removed(self, sp, slot):
+        await self.sm("PATCH", f"/spool/{sp['id']}", {"location": ""})
+        log.info("#%s %s aus %s entnommen", sp["id"], sp["filament"]["name"], slot)
+        asyncio.create_task(self.removed_notify(sp["id"], slot))
+
+    async def removed_notify(self, sid, slot):
+        # Kurz warten: nur umgesteckt (anderer Slot)? Dann keine Nachricht.
+        await asyncio.sleep(60)
+        try:
+            sp = await self.sm("GET", f"/spool/{sid}")
+        except Exception as e:
+            log.warning("Spule #%s: %s", sid, e)
+            return
+        if sp.get("location"):
+            return
+        name = sp["filament"]["name"]
+        last_box = dec(sp.get("extra"), "last_box")
+        rest = sp.get("remaining_weight")
+        rest_txt = f" (~{int(rest)} g übrig)" if rest is not None else ""
+        actions = []
+        if last_box:
+            actions.append({"action": f"{ACTION_BACK}{sid}", "title": f"Zurück in {last_box}"})
+        actions.append({"action": ACTION_OPEN, "title": "Andere Box", "uri": "app://de.max.filabox"})
+        await self.notify(
+            f"{name} entnommen",
+            f"Aus {slot}{rest_txt}. In welche Box kommt die Spule?",
+            actions=actions, tag=f"filabox-spool-{sid}",
+        )
+
+    async def notification_action(self, action):
+        if not action.startswith(ACTION_BACK):
+            return
+        sid = int(action[len(ACTION_BACK):])
+        async with self.lock:
+            sp = await self.sm("GET", f"/spool/{sid}")
+            box = dec(sp.get("extra"), "last_box")
+            if box and not (sp.get("location") or "").startswith("AMS"):
+                await self.sm("PATCH", f"/spool/{sid}", {"location": box})
+                log.info("#%s zurück in %s", sid, box)
+
+    # ---------- Ablauf ----------
+    async def full_sync(self):
+        for entity in SLOTS:
+            try:
+                await self.handle_slot(entity, await self.ha_get(f"/states/{entity}"))
+            except Exception as e:
+                log.warning("Sync %s: %s", entity, e)
+
+    async def run(self):
+        while True:
+            try:
+                async with self.s.ws_connect(HA_WS, heartbeat=30) as ws:
+                    await ws.receive_json()
+                    await ws.send_json({"type": "auth", "access_token": TOKEN})
+                    if (await ws.receive_json()).get("type") != "auth_ok":
+                        raise RuntimeError("HA-Anmeldung fehlgeschlagen")
+                    await ws.send_json({"id": 1, "type": "subscribe_events", "event_type": "state_changed"})
+                    await ws.send_json({"id": 2, "type": "subscribe_events", "event_type": "mobile_app_notification_action"})
+                    log.info("Verbunden, beobachte %d Slots", len(SLOTS))
+                    await self.full_sync()
+                    async for msg in ws:
+                        if msg.type != aiohttp.WSMsgType.TEXT:
+                            continue
+                        data = json.loads(msg.data)
+                        if data.get("type") != "event":
+                            continue
+                        ev = data["event"]
+                        try:
+                            if ev["event_type"] == "state_changed":
+                                eid = ev["data"]["entity_id"]
+                                if eid in SLOTS:
+                                    await self.handle_slot(eid, ev["data"].get("new_state"))
+                            elif ev["event_type"] == "mobile_app_notification_action":
+                                await self.notification_action(ev["data"].get("action", ""))
+                        except Exception as e:
+                            log.warning("Fehler bei Ereignis: %s", e)
+            except Exception as e:
+                log.warning("Verbindung verloren: %s – neuer Versuch in 10 s", e)
+            await asyncio.sleep(10)
+
+
+async def main():
+    async with aiohttp.ClientSession() as session:
+        await Sync(session).run()
+
+
+asyncio.run(main())
