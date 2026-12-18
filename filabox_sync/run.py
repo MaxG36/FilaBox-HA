@@ -18,7 +18,7 @@ log = logging.getLogger("filabox")
 
 OPTIONS = json.load(open("/data/options.json"))
 SPOOLMAN = OPTIONS["spoolman_url"].rstrip("/") + "/api/v1"
-NOTIFY = OPTIONS["notify_service"]
+NOTIFY = (OPTIONS.get("notify_service") or "").strip().removeprefix("notify.")
 DELAY = int(OPTIONS.get("removal_delay_seconds", 60))
 SLOTS = {s["entity"]: s["name"] for s in OPTIONS["slots"]}
 def _token():
@@ -111,6 +111,9 @@ class Sync:
             return await r.json()
 
     async def notify(self, title, message, actions=None, tag=None):
+        if not NOTIFY:
+            log.info("Keine Benachrichtigung (notify_service leer): %s – %s", title, message)
+            return
         data = {"title": title, "message": message, "data": {"group": "filabox"}}
         if actions:
             data["data"]["actions"] = actions
@@ -127,6 +130,8 @@ class Sync:
             log.warning("Notify fehlgeschlagen: %s", e)
 
     async def clear_notification(self, tag):
+        if not NOTIFY:
+            return
         try:
             async with self.s.post(
                 f"{HA_REST}/services/notify/{NOTIFY}",
@@ -260,6 +265,9 @@ class Sync:
                     await ws.send_json({"id": 1, "type": "subscribe_events", "event_type": "state_changed"})
                     await ws.send_json({"id": 2, "type": "subscribe_events", "event_type": "mobile_app_notification_action"})
                     log.info("Verbunden, beobachte %d Slots", len(SLOTS))
+                    if not NOTIFY:
+                        log.warning("notify_service ist leer – es werden keine Push-Nachrichten gesendet. "
+                                    "Handynamen in der Konfiguration eintragen, z. B. mobile_app_<handy>.")
                     await self.full_sync()
                     async for msg in ws:
                         if msg.type != aiohttp.WSMsgType.TEXT:
