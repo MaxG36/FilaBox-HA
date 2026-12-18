@@ -20,7 +20,17 @@ OPTIONS = json.load(open("/data/options.json"))
 SPOOLMAN = OPTIONS["spoolman_url"].rstrip("/") + "/api/v1"
 NOTIFY = OPTIONS["notify_service"]
 SLOTS = {s["entity"]: s["name"] for s in OPTIONS["slots"]}
-TOKEN = os.environ["SUPERVISOR_TOKEN"]
+def _token():
+    t = os.environ.get("SUPERVISOR_TOKEN")
+    if t:
+        return t
+    try:
+        return open("/run/s6/container_environment/SUPERVISOR_TOKEN").read().strip()
+    except Exception:
+        raise SystemExit("SUPERVISOR_TOKEN fehlt")
+
+
+TOKEN = _token()
 HA_REST = "http://supervisor/core/api"
 HA_WS = "ws://supervisor/core/websocket"
 STATE_FILE = "/data/state.json"
