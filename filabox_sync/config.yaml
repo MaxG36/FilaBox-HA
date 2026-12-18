@@ -1,5 +1,5 @@
 name: FilaBox Sync
-version: "0.1.3"
+version: "0.1.4"
 slug: filabox_sync
 description: Gleicht Bambu-AMS-Slots mit Spoolman ab (Ort, Restmenge) und fragt beim Entnehmen nach der Box.
 arch:
@@ -9,10 +9,15 @@ startup: application
 boot: auto
 init: false
 homeassistant_api: true
+ports:
+  7913/tcp: 7913
+ports_description:
+  7913/tcp: Status für die FilaBox-App
 options:
   spoolman_url: "http://192.168.178.10:7912"
   notify_service: ""
   removal_delay_seconds: 60
+  printer_online_entity: binary_sensor.3d_drucker_bambulab_h2d_online
   slots:
     - entity: sensor.3d_drucker_bambulab_ams_2_pro_slot_1
       name: "AMS 2 Pro · Slot 1"
@@ -28,6 +33,7 @@ schema:
   spoolman_url: url
   notify_service: "str?"
   removal_delay_seconds: int(10,3600)
+  printer_online_entity: "str?"
   slots:
     - entity: str
       name: str

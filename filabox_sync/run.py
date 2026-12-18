@@ -12,6 +12,7 @@ import os
 from datetime import datetime, timezone
 
 import aiohttp
+import aiohttp.web
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("filabox")
@@ -20,6 +21,7 @@ OPTIONS = json.load(open("/data/options.json"))
 SPOOLMAN = OPTIONS["spoolman_url"].rstrip("/") + "/api/v1"
 NOTIFY = (OPTIONS.get("notify_service") or "").strip().removeprefix("notify.")
 DELAY = int(OPTIONS.get("removal_delay_seconds", 60))
+ONLINE_ENTITY = OPTIONS.get("printer_online_entity") or "binary_sensor.3d_drucker_bambulab_h2d_online"
 SLOTS = {s["entity"]: s["name"] for s in OPTIONS["slots"]}
 def _token():
     t = os.environ.get("SUPERVISOR_TOKEN")
@@ -85,6 +87,7 @@ class Sync:
         self.s = session
         self.state = load_state()
         self.lock = asyncio.Lock()
+        self.connected = False
 
     # ---------- Spoolman ----------
     async def sm(self, method, path, body=None):
@@ -109,6 +112,40 @@ class Sync:
     async def ha_get(self, path):
         async with self.s.get(HA_REST + path, headers={"Authorization": f"Bearer {TOKEN}"}) as r:
             return await r.json()
+
+    # ---------- Status für die App ----------
+    async def status_handler(self, request):
+        online = None
+        slots = []
+        try:
+            st = await self.ha_get(f"/states/{ONLINE_ENTITY}")
+            online = st.get("state") == "on"
+            for entity, name in SLOTS.items():
+                s = await self.ha_get(f"/states/{entity}")
+                a = s.get("attributes", {})
+                slots.append({
+                    "name": name,
+                    "state": s.get("state"),
+                    "filament": a.get("name"),
+                    "color": a.get("color"),
+                    "tag": tag_of(a),
+                })
+        except Exception as e:
+            log.warning("Status: %s", e)
+        return aiohttp.web.json_response({
+            "sync": "ok",
+            "ha_connected": self.connected,
+            "printer_online": online,
+            "slots": slots,
+        })
+
+    async def start_status_server(self):
+        app = aiohttp.web.Application()
+        app.router.add_get("/status", self.status_handler)
+        runner = aiohttp.web.AppRunner(app)
+        await runner.setup()
+        await aiohttp.web.TCPSite(runner, "0.0.0.0", 7913).start()
+        log.info("Status-Server auf Port 7913")
 
     async def notify(self, title, message, actions=None, tag=None):
         if not NOTIFY:
@@ -264,6 +301,7 @@ class Sync:
                         raise RuntimeError("HA-Anmeldung fehlgeschlagen")
                     await ws.send_json({"id": 1, "type": "subscribe_events", "event_type": "state_changed"})
                     await ws.send_json({"id": 2, "type": "subscribe_events", "event_type": "mobile_app_notification_action"})
+                    self.connected = True
                     log.info("Verbunden, beobachte %d Slots", len(SLOTS))
                     if not NOTIFY:
                         log.warning("notify_service ist leer – es werden keine Push-Nachrichten gesendet. "
@@ -287,12 +325,15 @@ class Sync:
                             log.warning("Fehler bei Ereignis: %s", e)
             except Exception as e:
                 log.warning("Verbindung verloren: %s – neuer Versuch in 10 s", e)
+            self.connected = False
             await asyncio.sleep(10)
 
 
 async def main():
     async with aiohttp.ClientSession() as session:
-        await Sync(session).run()
+        sync = Sync(session)
+        await sync.start_status_server()
+        await sync.run()
 
 
 asyncio.run(main())
