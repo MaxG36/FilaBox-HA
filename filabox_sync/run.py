@@ -19,6 +19,7 @@ log = logging.getLogger("filabox")
 OPTIONS = json.load(open("/data/options.json"))
 SPOOLMAN = OPTIONS["spoolman_url"].rstrip("/") + "/api/v1"
 NOTIFY = OPTIONS["notify_service"]
+DELAY = int(OPTIONS.get("removal_delay_seconds", 60))
 SLOTS = {s["entity"]: s["name"] for s in OPTIONS["slots"]}
 def _token():
     t = os.environ.get("SUPERVISOR_TOKEN")
@@ -125,6 +126,17 @@ class Sync:
         except Exception as e:
             log.warning("Notify fehlgeschlagen: %s", e)
 
+    async def clear_notification(self, tag):
+        try:
+            async with self.s.post(
+                f"{HA_REST}/services/notify/{NOTIFY}",
+                json={"message": "clear_notification", "data": {"tag": tag}},
+                headers={"Authorization": f"Bearer {TOKEN}"},
+            ):
+                pass
+        except Exception as e:
+            log.warning("Nachricht entfernen fehlgeschlagen: %s", e)
+
     # ---------- Kernlogik ----------
     async def handle_slot(self, entity, state_obj):
         if state_obj is None:
@@ -175,6 +187,7 @@ class Sync:
                 extra["last_box"] = enc(loc)
             patch["location"] = slot
             log.info("#%s %s -> %s", sp["id"], sp["filament"]["name"], slot)
+            await self.clear_notification(f"filabox-spool-{sp['id']}")
         if uuid and not dec(sp.get("extra"), "tray_uuid"):
             extra["tray_uuid"] = enc(uuid)
         rem = attrs.get("remaining_weight_g")
@@ -195,7 +208,7 @@ class Sync:
 
     async def removed_notify(self, sid, slot):
         # Kurz warten: nur umgesteckt (anderer Slot)? Dann keine Nachricht.
-        await asyncio.sleep(60)
+        await asyncio.sleep(DELAY)
         try:
             sp = await self.sm("GET", f"/spool/{sid}")
         except Exception as e:
