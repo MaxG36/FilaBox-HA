@@ -206,6 +206,8 @@ class Sync:
                 return  # leer oder Fremdfilament ohne Tag
 
             if current is None:
+                current = await self.link_untagged(spools, attrs, tag, uuid, slot)
+            if current is None:
                 if tag not in self.state["notified_unknown"]:
                     self.state["notified_unknown"].append(tag)
                     save_state(self.state)
@@ -219,6 +221,36 @@ class Sync:
                 return
 
             await self.inserted(current, slot, attrs, uuid)
+
+    async def link_untagged(self, spools, attrs, tag, uuid, slot):
+        """Spule ohne Tags (per Karton eingelagert) mit dem ersten AMS-Kontakt verknüpfen."""
+        fid = (attrs.get("filament_id") or "").upper()
+        color = (attrs.get("color") or "").lstrip("#")[:6].upper()
+        if not fid:
+            return None
+        cands = [
+            sp for sp in spools
+            if not dec(sp.get("extra"), "tag_uid_1")
+            and not (sp.get("location") or "").startswith("AMS")
+            and (dec(sp["filament"].get("extra"), "bambu_filament_id") or "").upper() == fid
+            and (sp["filament"].get("color_hex") or "").upper() == color
+        ]
+        if not cands:
+            return None
+        cands.sort(key=lambda sp: (sp.get("first_used") is not None, sp["id"]))  # ungeöffnete zuerst
+        sp = cands[0]
+        extra = {"tag_uid_1": enc(tag)}
+        if uuid:
+            extra["tray_uuid"] = enc(uuid)
+        await self.sm("PATCH", f"/spool/{sp['id']}", {"extra": extra})
+        log.info("#%s %s mit Tag %s verknüpft (%s)", sp["id"], sp["filament"]["name"], tag, slot)
+        await self.notify(
+            "Spule verknüpft",
+            f"{sp['filament']['name']} wurde im {slot} erkannt und mit dem Tag verknüpft. "
+            "Den zweiten Tag kannst du später in FilaBox nachscannen.",
+            tag=f"filabox-link-{sp['id']}",
+        )
+        return await self.sm("GET", f"/spool/{sp['id']}")
 
     async def inserted(self, sp, slot, attrs, uuid):
         patch = {}
