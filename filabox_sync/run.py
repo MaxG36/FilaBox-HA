@@ -233,9 +233,13 @@ class Sync:
         if uuid and not dec(sp.get("extra"), "tray_uuid"):
             extra["tray_uuid"] = enc(uuid)
         rem = attrs.get("remaining_weight_g")
+        pending = dec(sp.get("extra"), "ams_pending") == "1"
         if attrs.get("remain_enabled") and isinstance(rem, (int, float)) and rem >= 0:
-            if abs((sp.get("remaining_weight") or 0) - rem) >= 1:
+            if pending or abs((sp.get("remaining_weight") or 0) - rem) >= 1:
                 patch["remaining_weight"] = rem
+            if pending:
+                extra["ams_pending"] = enc("")
+                log.info("#%s Restmenge vom AMS übernommen: %s g", sp["id"], rem)
         if not sp.get("first_used"):
             patch["first_used"] = datetime.now(timezone.utc).isoformat()
         if extra:
