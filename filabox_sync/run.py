@@ -213,7 +213,7 @@ class Sync:
                         "Unbekannte Bambu-Spule",
                         f"{attrs.get('name', 'Spule')} in {slot} ist noch nicht in FilaBox. "
                         "Spule mit „Neue Spule“ einlagern.",
-                        actions=[{"action": ACTION_OPEN, "title": "FilaBox öffnen", "uri": "app://de.max.filabox"}],
+                        actions=[{"action": ACTION_OPEN, "title": "FilaBox öffnen", "uri": "app://de.maxg36.filabox"}],
                         tag=f"filabox-unknown-{tag}",
                     )
                 return
@@ -265,7 +265,7 @@ class Sync:
         actions = []
         if last_box:
             actions.append({"action": f"{ACTION_BACK}{sid}", "title": f"Zurück in {last_box}"})
-        actions.append({"action": ACTION_OPEN, "title": "Andere Box", "uri": "app://de.max.filabox"})
+        actions.append({"action": ACTION_OPEN, "title": "Andere Box", "uri": "app://de.maxg36.filabox"})
         await self.notify(
             f"{name} entnommen",
             f"Aus {slot}{rest_txt}. In welche Box kommt die Spule?",
