@@ -1,5 +1,5 @@
 name: FilaBox Sync
-version: "0.1.7"
+version: "0.1.8"
 slug: filabox_sync
 description: Gleicht Bambu-AMS-Slots mit Spoolman ab (Ort, Restmenge) und fragt beim Entnehmen nach der Box.
 arch:

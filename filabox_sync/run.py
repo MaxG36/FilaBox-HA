@@ -139,9 +139,51 @@ class Sync:
             "slots": slots,
         })
 
+    # ---------- Box-Codes (Code -> Lagerort) ----------
+    BOXES_FILE = "/data/boxes.json"
+
+    def load_boxes(self):
+        try:
+            return json.load(open(self.BOXES_FILE))
+        except Exception:
+            return {"codes": {}, "next_id": 1}
+
+    def save_boxes(self, data):
+        json.dump(data, open(self.BOXES_FILE, "w"))
+
+    async def boxes_get(self, request):
+        return aiohttp.web.json_response(self.load_boxes())
+
+    async def boxes_post(self, request):
+        """{"set": {code: location}} | {"rename": {"from": a, "to": b}} | {"allocate": true}"""
+        body = await request.json()
+        data = self.load_boxes()
+        if "set" in body:
+            for code, loc in body["set"].items():
+                if loc:
+                    data["codes"][code] = loc
+                else:
+                    data["codes"].pop(code, None)
+        if "rename" in body:
+            a, b = body["rename"]["from"], body["rename"]["to"]
+            for code, loc in list(data["codes"].items()):
+                if loc == a:
+                    data["codes"][code] = b
+            data["codes"]["loc:" + a] = b
+            for k, v in list(data["codes"].items()):
+                if k.startswith("loc:") and v == a:
+                    data["codes"][k] = b
+        if body.get("allocate"):
+            data["allocated"] = data.get("next_id", 1)
+            data["next_id"] = data["allocated"] + 1
+        self.save_boxes(data)
+        return aiohttp.web.json_response(data)
+
     async def start_status_server(self):
         app = aiohttp.web.Application()
         app.router.add_get("/status", self.status_handler)
+        app.router.add_get("/boxes", self.boxes_get)
+        app.router.add_post("/boxes", self.boxes_post)
         runner = aiohttp.web.AppRunner(app)
         await runner.setup()
         await aiohttp.web.TCPSite(runner, "0.0.0.0", 7913).start()
