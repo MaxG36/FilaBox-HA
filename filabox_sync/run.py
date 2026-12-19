@@ -299,7 +299,7 @@ class Sync:
         extra = {}
         loc = sp.get("location")
         if loc != slot:
-            if loc and loc.startswith("Box "):
+            if loc and not loc.startswith("AMS"):
                 extra["last_box"] = enc(loc)
             patch["location"] = slot
             log.info("#%s %s -> %s", sp["id"], sp["filament"]["name"], slot)
