@@ -9,6 +9,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 from datetime import datetime, timezone
 
 import aiohttp
@@ -23,6 +24,23 @@ NOTIFY = (OPTIONS.get("notify_service") or "").strip().removeprefix("notify.")
 DELAY = int(OPTIONS.get("removal_delay_seconds", 60))
 ONLINE_ENTITY = OPTIONS.get("printer_online_entity") or "binary_sensor.3d_drucker_bambulab_h2d_online"
 SLOTS = {s["entity"]: s["name"] for s in OPTIONS["slots"]}
+USAGE_FILE = "/data/usage.jsonl"
+
+
+def _ams_units():
+    """AMS-Einheiten aus den Slot-Entitäten ableiten:
+    sensor.<geraet>_ams_2_pro_slot_1 -> Basis <geraet>_ams_2_pro, Slots mit Namens-Präfix "AMS 2 Pro"."""
+    units = {}
+    for ent, name in SLOTS.items():
+        m = re.match(r"sensor\.(.+)_slot_\d+$", ent)
+        if not m:
+            continue
+        u = units.setdefault(m.group(1), {"slots": []})
+        u["slots"].append(name)
+    return units
+
+
+AMS_UNITS = _ams_units()
 def _token():
     t = os.environ.get("SUPERVISOR_TOKEN")
     if t:
@@ -184,6 +202,7 @@ class Sync:
         app.router.add_get("/status", self.status_handler)
         app.router.add_get("/boxes", self.boxes_get)
         app.router.add_post("/boxes", self.boxes_post)
+        app.router.add_get("/usage", self.usage_get)
         runner = aiohttp.web.AppRunner(app)
         await runner.setup()
         await aiohttp.web.TCPSite(runner, "0.0.0.0", 7913).start()
@@ -311,6 +330,9 @@ class Sync:
         if attrs.get("remain_enabled") and isinstance(rem, (int, float)) and rem >= 0:
             if pending or abs((sp.get("remaining_weight") or 0) - rem) >= 1:
                 patch["remaining_weight"] = rem
+                old = sp.get("remaining_weight")
+                if not pending and loc == slot and old is not None and 0 < old - rem < 1000:
+                    self.log_usage(sp, old - rem)
             if pending:
                 extra["ams_pending"] = enc("")
                 log.info("#%s Restmenge vom AMS übernommen: %s g", sp["id"], rem)
@@ -361,14 +383,75 @@ class Sync:
                 await self.sm("PATCH", f"/spool/{sid}", {"location": box})
                 log.info("#%s zurück in %s", sid, box)
 
+    # ---------- Verbrauch ----------
+    def log_usage(self, sp, grams):
+        f = sp.get("filament", {})
+        rec = {
+            "t": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "spool": sp["id"], "filament": f.get("id"), "name": f.get("name"),
+            "material": f.get("material"), "color": f.get("color_hex"),
+            "price": f.get("price"), "weight": f.get("weight"), "g": round(grams, 1),
+        }
+        with open(USAGE_FILE, "a") as fh:
+            fh.write(json.dumps(rec) + "\n")
+
+    async def usage_get(self, request):
+        try:
+            rows = [json.loads(l) for l in open(USAGE_FILE) if l.strip()]
+        except FileNotFoundError:
+            rows = []
+        return aiohttp.web.json_response(rows)
+
+    # ---------- Trocknung ----------
+    async def handle_drying(self, base, new_state):
+        """AMS-Trocknung beobachten; nach einem vollständigen Lauf die Spulen darin als getrocknet eintragen."""
+        st = (new_state or {}).get("state")
+        runs = self.state.setdefault("drying", {})
+        if st == "on":
+            if base not in runs:
+                dur = None
+                for key in ("trocknungsdauer", "drying_duration"):
+                    try:
+                        v = (await self.ha_get(f"/states/sensor.{base}_{key}")).get("state")
+                        dur = float(v)
+                        break
+                    except Exception:
+                        pass
+                runs[base] = {"start": new_state.get("last_changed") or datetime.now(timezone.utc).isoformat(), "hours": dur}
+                save_state(self.state)
+                log.info("Trocknung gestartet: %s (%s h)", base, dur)
+            return
+        if st != "off" or base not in runs:
+            return  # unavailable/unknown: Lauf offen lassen
+        run = runs.pop(base)
+        save_state(self.state)
+        start = datetime.fromisoformat(run["start"].replace("Z", "+00:00"))
+        hours = (datetime.now(timezone.utc) - start).total_seconds() / 3600
+        need = 0.9 * run["hours"] if run.get("hours") else 2.0
+        if hours < max(need, 0.5):
+            log.info("Trocknung %s nach %.1f h abgebrochen – nicht eingetragen", base, hours)
+            return
+        today = datetime.now().date().isoformat()
+        slots = AMS_UNITS.get(base, {}).get("slots", [])
+        async with self.lock:
+            for sp in await self.spools():
+                if sp.get("location") in slots:
+                    await self.sm("PATCH", f"/spool/{sp['id']}", {"extra": {"last_dried": enc(today)}})
+                    log.info("#%s %s als getrocknet eingetragen (%s, %.1f h)", sp["id"], sp["filament"]["name"], base, hours)
+
+    def drying_entity(self, eid):
+        for base in AMS_UNITS:
+            if eid in (f"binary_sensor.{base}_trocknen", f"binary_sensor.{base}_drying"):
+                return base
+        return None
+
     # ---------- Nachschub ----------
     STOCK_LIMIT = 500
 
     async def check_stock(self):
         filaments = await self.sm("GET", "/filament")
         spools = await self.sm("GET", "/spool?allow_archived=false")
-        st = load_state()
-        notified = set(st.get("stock_low", []))
+        notified = set(self.state.get("stock_low", []))
         low_now = {}
         for f in filaments:
             if dec(f.get("extra"), "watch_stock") != "1":
@@ -389,9 +472,8 @@ class Sync:
                 log.info("Nachschub-Warnung: %s – %s", name, text)
         for fid in notified - set(low_now):
             await self.clear_notification(f"filabox-stock-{fid}")
-        st = load_state()
-        st["stock_low"] = sorted(low_now)
-        save_state(st)
+        self.state["stock_low"] = sorted(low_now)
+        save_state(self.state)
 
     async def stock_loop(self):
         await asyncio.sleep(30)
@@ -426,6 +508,15 @@ class Sync:
                         log.warning("notify_service ist leer – es werden keine Push-Nachrichten gesendet. "
                                     "Handynamen in der Konfiguration eintragen, z. B. mobile_app_<handy>.")
                     await self.full_sync()
+                    for base in AMS_UNITS:
+                        for suffix in ("trocknen", "drying"):
+                            try:
+                                stt = await self.ha_get(f"/states/binary_sensor.{base}_{suffix}")
+                                if stt.get("state") == "on":
+                                    await self.handle_drying(base, stt)
+                                break
+                            except Exception:
+                                pass
                     async for msg in ws:
                         if msg.type != aiohttp.WSMsgType.TEXT:
                             continue
@@ -438,6 +529,8 @@ class Sync:
                                 eid = ev["data"]["entity_id"]
                                 if eid in SLOTS:
                                     await self.handle_slot(eid, ev["data"].get("new_state"))
+                                elif eid.startswith("binary_sensor.") and (base := self.drying_entity(eid)):
+                                    await self.handle_drying(base, ev["data"].get("new_state"))
                             elif ev["event_type"] == "mobile_app_notification_action":
                                 await self.notification_action(ev["data"].get("action", ""))
                         except Exception as e:
