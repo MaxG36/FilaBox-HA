@@ -392,6 +392,7 @@ class Sync:
             "material": f.get("material"), "color": f.get("color_hex"),
             "price": sp.get("price") if sp.get("price") is not None else f.get("price"),
             "weight": sp.get("initial_weight") or f.get("weight") or 1000, "g": round(grams, 1),
+            "list_price": f.get("price"), "list_weight": f.get("weight") or 1000,
         }
         with open(USAGE_FILE, "a") as fh:
             fh.write(json.dumps(rec) + "\n")
