@@ -390,7 +390,8 @@ class Sync:
             "t": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "spool": sp["id"], "filament": f.get("id"), "name": f.get("name"),
             "material": f.get("material"), "color": f.get("color_hex"),
-            "price": f.get("price"), "weight": f.get("weight"), "g": round(grams, 1),
+            "price": sp.get("price") if sp.get("price") is not None else f.get("price"),
+            "weight": sp.get("initial_weight") or f.get("weight") or 1000, "g": round(grams, 1),
         }
         with open(USAGE_FILE, "a") as fh:
             fh.write(json.dumps(rec) + "\n")
