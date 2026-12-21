@@ -58,10 +58,6 @@ STATE_FILE = "/data/state.json"
 
 ACTION_BACK = "FILABOX_BACK_"
 ACTION_OPEN = "FILABOX_OPEN"
-ACTION_EMPTY = "FILABOX_EMPTY_"
-ACTION_UNDO = "FILABOX_UNDO_"
-EMPTY_G = 15      # Restmenge, ab der eine entnommene Spule automatisch als leer gilt
-ASK_EMPTY_G = 150  # darunter bietet die Nachricht zusätzlich "Leer – austragen" an
 
 
 def load_state():
@@ -363,26 +359,6 @@ class Sync:
         if sp.get("location"):
             return
         name = sp["filament"]["name"]
-        rest = sp.get("remaining_weight")
-        if rest is not None and rest <= EMPTY_G:
-            await self.archive_empty(sp, slot)
-            return
-        await self.ask_box(sp, slot)
-
-    async def archive_empty(self, sp, slot):
-        sid = sp["id"]
-        await self.sm("PATCH", f"/spool/{sid}", {"archived": True})
-        log.info("#%s %s leer – automatisch ausgetragen", sid, sp["filament"]["name"])
-        await self.notify(
-            f"{sp['filament']['name']} leer",
-            f"Spule aus {slot} ist aufgebraucht und wurde ausgetragen.",
-            actions=[{"action": f"{ACTION_UNDO}{sid}", "title": "Doch nicht leer"}],
-            tag=f"filabox-spool-{sid}",
-        )
-
-    async def ask_box(self, sp, slot):
-        sid = sp["id"]
-        name = sp["filament"]["name"]
         last_box = dec(sp.get("extra"), "last_box")
         rest = sp.get("remaining_weight")
         rest_txt = f" (~{int(rest)} g übrig)" if rest is not None else ""
@@ -390,8 +366,6 @@ class Sync:
         if last_box:
             actions.append({"action": f"{ACTION_BACK}{sid}", "title": f"Zurück in {last_box}"})
         actions.append({"action": ACTION_OPEN, "title": "Andere Box", "uri": "app://de.maxg36.filabox"})
-        if rest is None or rest < ASK_EMPTY_G:
-            actions.append({"action": f"{ACTION_EMPTY}{sid}", "title": "Leer – austragen"})
         await self.notify(
             f"{name} entnommen",
             f"Aus {slot}{rest_txt}. In welche Box kommt die Spule?",
@@ -399,20 +373,6 @@ class Sync:
         )
 
     async def notification_action(self, action):
-        if action.startswith(ACTION_EMPTY):
-            sid = int(action[len(ACTION_EMPTY):])
-            async with self.lock:
-                await self.sm("PATCH", f"/spool/{sid}", {"archived": True})
-            log.info("#%s per Nachricht als leer ausgetragen", sid)
-            return
-        if action.startswith(ACTION_UNDO):
-            sid = int(action[len(ACTION_UNDO):])
-            async with self.lock:
-                await self.sm("PATCH", f"/spool/{sid}", {"archived": False})
-                sp = await self.sm("GET", f"/spool/{sid}")
-            log.info("#%s wieder aktiv (doch nicht leer)", sid)
-            await self.ask_box(sp, "dem AMS")
-            return
         if not action.startswith(ACTION_BACK):
             return
         sid = int(action[len(ACTION_BACK):])
