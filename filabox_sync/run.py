@@ -361,6 +361,47 @@ class Sync:
                 await self.sm("PATCH", f"/spool/{sid}", {"location": box})
                 log.info("#%s zurück in %s", sid, box)
 
+    # ---------- Nachschub ----------
+    STOCK_LIMIT = 500
+
+    async def check_stock(self):
+        filaments = await self.sm("GET", "/filament")
+        spools = await self.sm("GET", "/spool?allow_archived=false")
+        st = load_state()
+        notified = set(st.get("stock_low", []))
+        low_now = {}
+        for f in filaments:
+            if dec(f.get("extra"), "watch_stock") != "1":
+                continue
+            mine = [sp for sp in spools if sp.get("filament", {}).get("id") == f["id"]]
+            name = f.get("name") or f"Filament #{f['id']}"
+            if not mine:
+                low_now[str(f["id"])] = (name, "Aufgebraucht – keine Spule mehr auf Lager.")
+            elif len(mine) == 1:
+                rest = mine[0].get("remaining_weight")
+                if rest is not None and rest < self.STOCK_LIMIT and dec(mine[0].get("extra"), "ams_pending") != "1":
+                    low_now[str(f["id"])] = (name, f"Letzte Spule nur noch ~{int(rest)} g.")
+        for fid, (name, text) in low_now.items():
+            if fid not in notified:
+                await self.notify(f"Nachkaufen: {name}", text,
+                                  actions=[{"action": ACTION_OPEN, "title": "FilaBox öffnen", "uri": "app://de.maxg36.filabox"}],
+                                  tag=f"filabox-stock-{fid}")
+                log.info("Nachschub-Warnung: %s – %s", name, text)
+        for fid in notified - set(low_now):
+            await self.clear_notification(f"filabox-stock-{fid}")
+        st = load_state()
+        st["stock_low"] = sorted(low_now)
+        save_state(st)
+
+    async def stock_loop(self):
+        await asyncio.sleep(30)
+        while True:
+            try:
+                await self.check_stock()
+            except Exception as e:
+                log.warning("Bestandsprüfung: %s", e)
+            await asyncio.sleep(300)
+
     # ---------- Ablauf ----------
     async def full_sync(self):
         for entity in SLOTS:
@@ -411,6 +452,7 @@ async def main():
     async with aiohttp.ClientSession() as session:
         sync = Sync(session)
         await sync.start_status_server()
+        asyncio.create_task(sync.stock_loop())
         await sync.run()
 
 
