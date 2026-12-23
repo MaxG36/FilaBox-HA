@@ -365,7 +365,8 @@ class Sync:
         actions = []
         if last_box:
             actions.append({"action": f"{ACTION_BACK}{sid}", "title": f"Zurück in {last_box}"})
-        actions.append({"action": ACTION_OPEN, "title": "Andere Box", "uri": "app://de.maxg36.filabox"})
+        actions.append({"action": ACTION_OPEN, "title": "Andere Box" if last_box else "In Box einlagern",
+                        "uri": f"filabox://store/{sid}"})
         await self.notify(
             f"{name} entnommen",
             f"Aus {slot}{rest_txt}. In welche Box kommt die Spule?",
