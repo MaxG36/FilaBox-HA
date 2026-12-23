@@ -25,6 +25,81 @@ DELAY = int(OPTIONS.get("removal_delay_seconds", 60))
 ONLINE_ENTITY = OPTIONS.get("printer_online_entity") or "binary_sensor.3d_drucker_bambulab_h2d_online"
 SLOTS = {s["entity"]: s["name"] for s in OPTIONS["slots"]}
 USAGE_FILE = "/data/usage.jsonl"
+DEVICES_FILE = "/data/devices.json"
+
+
+def _fcm_account():
+    raw = (OPTIONS.get("fcm_service_account") or "").strip()
+    if not raw:
+        return None
+    try:
+        acc = json.loads(raw)
+        return acc if acc.get("private_key") and acc.get("client_email") and acc.get("project_id") else None
+    except Exception as e:
+        log.warning("fcm_service_account ist kein gültiges JSON: %s", e)
+        return None
+
+
+FCM = _fcm_account()
+
+
+class FcmSender:
+    """Firebase Cloud Messaging (HTTP v1) mit Service-Account – Push direkt an die FilaBox-App."""
+
+    def __init__(self, session, account):
+        self.s = session
+        self.acc = account
+        self.token = None
+        self.expires = 0
+
+    async def access_token(self):
+        import base64, time
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import padding
+        if self.token and time.time() < self.expires - 60:
+            return self.token
+        now = int(time.time())
+        b64 = lambda d: base64.urlsafe_b64encode(d).rstrip(b"=")
+        header = b64(json.dumps({"alg": "RS256", "typ": "JWT"}).encode())
+        claims = b64(json.dumps({
+            "iss": self.acc["client_email"], "scope": "https://www.googleapis.com/auth/firebase.messaging",
+            "aud": "https://oauth2.googleapis.com/token", "iat": now, "exp": now + 3600,
+        }).encode())
+        key = serialization.load_pem_private_key(self.acc["private_key"].encode(), password=None)
+        sig = b64(key.sign(header + b"." + claims, padding.PKCS1v15(), hashes.SHA256()))
+        jwt = (header + b"." + claims + b"." + sig).decode()
+        async with self.s.post("https://oauth2.googleapis.com/token", data={
+            "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer", "assertion": jwt,
+        }) as r:
+            d = await r.json()
+            if "access_token" not in d:
+                raise RuntimeError(f"Google-Anmeldung fehlgeschlagen: {d}")
+            self.token = d["access_token"]
+            self.expires = now + int(d.get("expires_in", 3600))
+            return self.token
+
+    async def send(self, device_token, data):
+        url = f"https://fcm.googleapis.com/v1/projects/{self.acc['project_id']}/messages:send"
+        msg = {"message": {"token": device_token, "data": {k: str(v) for k, v in data.items()},
+                           "android": {"priority": "high"}}}
+        async with self.s.post(url, json=msg, headers={"Authorization": f"Bearer {await self.access_token()}"}) as r:
+            if r.status == 404 or r.status == 400 and "UNREGISTERED" in await r.text():
+                return "gone"
+            if r.status >= 300:
+                log.warning("FCM-Versand fehlgeschlagen: %s %s", r.status, await r.text())
+                return "error"
+            return "ok"
+
+
+def load_devices():
+    try:
+        return json.load(open(DEVICES_FILE))
+    except Exception:
+        return {}
+
+
+def save_devices(d):
+    json.dump(d, open(DEVICES_FILE, "w"))
 
 
 def _ams_units():
@@ -106,6 +181,8 @@ class Sync:
         self.state = load_state()
         self.lock = asyncio.Lock()
         self.connected = False
+        self.fcm = FcmSender(session, FCM) if FCM else None
+        log.info("Push direkt an FilaBox: %s", "aktiv" if self.fcm else "aus (Benachrichtigung über Home Assistant)")
 
     # ---------- Spoolman ----------
     async def sm(self, method, path, body=None):
@@ -203,12 +280,39 @@ class Sync:
         app.router.add_get("/boxes", self.boxes_get)
         app.router.add_post("/boxes", self.boxes_post)
         app.router.add_get("/usage", self.usage_get)
+        app.router.add_post("/devices", self.devices_post)
+        app.router.add_post("/action", self.action_post)
+        app.router.add_post("/push/test", self.push_test)
         runner = aiohttp.web.AppRunner(app)
         await runner.setup()
         await aiohttp.web.TCPSite(runner, "0.0.0.0", 7913).start()
         log.info("Status-Server auf Port 7913")
 
+    async def push(self, data):
+        """An alle registrierten FilaBox-Geräte senden. True, wenn mindestens eines erreicht wurde."""
+        if not self.fcm:
+            return False
+        devices = load_devices()
+        if not devices:
+            return False
+        ok = False
+        for tok in list(devices):
+            try:
+                res = await self.fcm.send(tok, data)
+            except Exception as e:
+                log.warning("FCM: %s", e)
+                continue
+            if res == "gone":
+                devices.pop(tok, None)
+                save_devices(devices)
+                log.info("Abgemeldetes Gerät entfernt")
+            ok = ok or res == "ok"
+        return ok
+
     async def notify(self, title, message, actions=None, tag=None):
+        if await self.push({"type": "notify", "title": title, "body": message, "tag": tag or "",
+                            "actions": json.dumps(actions or [])}):
+            return
         if not NOTIFY:
             log.info("Keine Benachrichtigung (notify_service leer): %s – %s", title, message)
             return
@@ -228,6 +332,8 @@ class Sync:
             log.warning("Notify fehlgeschlagen: %s", e)
 
     async def clear_notification(self, tag):
+        if await self.push({"type": "clear", "tag": tag}):
+            return
         if not NOTIFY:
             return
         try:
@@ -383,6 +489,29 @@ class Sync:
             if box and not (sp.get("location") or "").startswith("AMS"):
                 await self.sm("PATCH", f"/spool/{sid}", {"location": box})
                 log.info("#%s zurück in %s", sid, box)
+
+    # ---------- Push-Geräte ----------
+    async def devices_post(self, request):
+        body = await request.json()
+        tok = (body.get("token") or "").strip()
+        if not tok:
+            return aiohttp.web.json_response({"error": "token fehlt"}, status=400)
+        d = load_devices()
+        d[tok] = {"name": body.get("name") or "", "seen": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+        save_devices(d)
+        return aiohttp.web.json_response({"ok": True, "fcm": bool(self.fcm), "devices": len(d)})
+
+    async def action_post(self, request):
+        body = await request.json()
+        await self.notification_action(body.get("action", ""))
+        return aiohttp.web.json_response({"ok": True})
+
+    async def push_test(self, request):
+        if not self.fcm:
+            return aiohttp.web.json_response({"ok": False, "error": "FCM ist in FilaBox Sync nicht eingerichtet"})
+        ok = await self.push({"type": "notify", "title": "FilaBox", "body": "Test: Benachrichtigungen kommen direkt in FilaBox an.",
+                              "tag": "filabox-test", "actions": "[]"})
+        return aiohttp.web.json_response({"ok": ok, "error": None if ok else "Kein Gerät erreicht"})
 
     # ---------- Verbrauch ----------
     def log_usage(self, sp, grams):
